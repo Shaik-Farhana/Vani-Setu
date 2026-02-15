@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Vani-Setu - AI Opportunity Intelligence Platform
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Environment name
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        SCHEMES_TABLE: !Ref SchemesTable
+        USERS_TABLE: !Ref UsersTable
+        SUMMARIES_TABLE: !Ref SchemeSummariesTable
+        INTERACTIONS_TABLE: !Ref InteractionsTable
+        SCHEMES_BUCKET: !Ref SchemesBucket
+        ASSETS_BUCKET: !Ref AssetsBucket
+        AWS_REGION_NAME: !Ref AWS::Region
+
+Resources:
+  # DynamoDB Tables
+  SchemesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub vani-setu-schemes-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: scheme_id
+          AttributeType: S
+        - AttributeName: deadline
+          AttributeType: S
+        - AttributeName: state
+          AttributeType: S
+      KeySchema:
+        - AttributeName: scheme_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: deadline-index
+          KeySchema:
+            - AttributeName: deadline
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: geography-index
+          KeySchema:
+            - AttributeName: state
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub vani-setu-users-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+
+  SchemeSummariesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub vani-setu-summaries-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: summary_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: summary_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  InteractionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub vani-setu-interactions-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: interaction_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: interaction_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: user_id-index
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # S3 Buckets
+  SchemesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub vani-setu-schemes-${Environment}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub vani-setu-assets-${Environment}-${AWS::AccountId}
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+
+  # Lambda Functions
+  CreateProfileFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-create-profile-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.create_profile_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/profile
+            Method: POST
+            RestApiId: !Ref ApiGateway
+
+  GetEligibleSchemesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-eligible-schemes-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.get_eligible_schemes_handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref SchemesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/eligible-schemes
+            Method: GET
+            RestApiId: !Ref ApiGateway
+
+  GetSchemeDetailsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-scheme-details-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.get_scheme_details_handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchemesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchemeSummariesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/scheme-details
+            Method: GET
+            RestApiId: !Ref ApiGateway
+
+  AskQuestionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-ask-question-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.ask_question_handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SchemesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InteractionsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/ask-question
+            Method: POST
+            RestApiId: !Ref ApiGateway
+
+  VoiceInputFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-voice-input-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.voice_input_handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref SchemesBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: '*'
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/voice-input
+            Method: POST
+            RestApiId: !Ref ApiGateway
+
+  TextToSpeechFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub vani-setu-text-to-speech-${Environment}
+      CodeUri: ../backend/
+      Handler: handlers.text_to_speech_handler
+      MemorySize: 1024
+      Timeout: 60
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref SchemesBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+              Resource: '*'
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /api/text-to-speech
+            Method: POST
+            RestApiId: !Ref ApiGateway
+
+  # API Gateway
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub vani-setu-api-${Environment}
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  
+  SchemesTableName:
+    Description: Schemes DynamoDB table name
+    Value: !Ref SchemesTable
+  
+  UsersTableName:
+    Description: Users DynamoDB table name
+    Value: !Ref UsersTable
+  
+  SummariesTableName:
+    Description: Summaries DynamoDB table name
+    Value: !Ref SchemeSummariesTable
+  
+  InteractionsTableName:
+    Description: Interactions DynamoDB table name
+    Value: !Ref InteractionsTable
+  
+  SchemesBucketName:
+    Description: Schemes S3 bucket name
+    Value: !Ref SchemesBucket
+  
+  AssetsBucketName:
+    Description: Assets S3 bucket name
+    Value: !Ref AssetsBucket
